@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       test_notification:
-        description: "分别发送 NDQ 和 SP500 Telegram/邮件测试通知"
+        description: "分别发送 NDQ 和 SP500 邮件测试通知"
         required: false
         default: false
         type: boolean
@@ -43,8 +43,6 @@ jobs:
       - name: Check index and notify
         env:
           MARKET: ${{ matrix.market }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}

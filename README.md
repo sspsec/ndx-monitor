@@ -1,6 +1,6 @@
 # NDQ / 标普500监控与场内加仓提醒
 
-这是一个基于 GitHub Actions 的指数监控工具。它每天获取 Yahoo Finance 的美股日线数据，计算回撤和 MA60 条件，并在达到分档信号时通过 Telegram 和/或邮件提醒。
+这是一个基于 GitHub Actions 的指数监控工具。它每天获取 Yahoo Finance 的美股日线数据，计算回撤和 MA60 条件，并在达到分档信号时通过 邮件提醒。
 
 它不依赖 TradingView 警报，也不会自动下单：场内 ETF 需要你自行按金额买入，场外基金定投继续按原平台计划执行。
 
@@ -43,14 +43,7 @@ GitHub Actions 使用 UTC，工作流配置为：
 
 在仓库的 `Settings → Secrets and variables → Actions` 中添加以下变量。
 
-### Telegram（可选）
-
-```text
-TELEGRAM_BOT_TOKEN=机器人 Token
-TELEGRAM_CHAT_ID=接收消息的 Chat ID
-```
-
-### SMTP 邮件（可选）
+### SMTP 邮件
 
 iCloud 示例：
 
@@ -64,7 +57,7 @@ EMAIL_TO=接收提醒的邮箱
 SMTP_USE_SSL=false
 ```
 
-`SMTP_PASSWORD` 必须是 Apple 账户生成的“应用专用密码”，不能填写 iCloud 普通登录密码。未配置完整的一种通知方式时，另一种仍可独立工作。
+`SMTP_PASSWORD` 必须是 Apple 账户生成的“应用专用密码”，不能填写 iCloud 普通登录密码。未配置完整 SMTP 信息时会跳过邮件发送。
 
 ## 手动测试通知
 
@@ -91,12 +84,11 @@ MARKET=sp500 python3 monitor.py
 
 正常没有触发信号时会输出 `NO_SIGNAL`；触发信号时会打印完整提醒内容并发送已配置的通知。
 
-Telegram 返回 5xx 服务端错误时，最多尝试 3 次，重试前分别等待 1 秒、2 秒。请求超时等发送结果未知的异常不自动重试，以降低重复通知的风险。Telegram 失败后仍会尝试邮件；任一渠道发送失败，工作流仍会报错，日志会汇总失败原因。服务端错误后重试仍可能产生重复通知。
 
 ## 注意事项
 
 - Yahoo Finance 指数数据用于判断大方向，不等于国内 ETF 的实时价格。
 - 国内 ETF 还会受到汇率、溢价/折价、管理费、交易时差和跟踪误差影响。
 - 信号是策略提醒，不构成投资建议；实际买入前请结合 ETF 溢价、流动性和个人风险承受能力判断。
-- 不要把 Bot Token、SMTP 密码、Apple 应用专用密码或 GitHub Token 写入代码；统一放进 GitHub Secrets。
+- 不要把 SMTP 密码、Apple 应用专用密码或 GitHub Token 写入代码；统一放进 GitHub Secrets。
 
