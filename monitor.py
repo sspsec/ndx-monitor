@@ -8,6 +8,7 @@ import os
 import smtplib
 import ssl
 import sys
+import time
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -184,12 +185,27 @@ def send_telegram(message: str) -> None:
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         return
-    response = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat_id, "text": message},
-        timeout=20,
-    )
-    response.raise_for_status()
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": message},
+                timeout=20,
+            )
+        except requests.RequestException:
+            # 请求异常可能包含带 Token 的 URL，不向日志传播原始异常。
+            raise RuntimeError("Telegram 请求失败，发送结果未知") from None
+        if 500 <= response.status_code < 600 and attempt < 2:
+            time.sleep(2 ** attempt)
+            continue
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError(
+                f"Telegram 发送失败：HTTP {response.status_code}（尝试 {attempt + 1} 次）"
+            )
+        payload = response.json()
+        if not payload.get("ok"):
+            raise RuntimeError("Telegram 未确认消息发送成功")
+        return
 
 
 def send_email(message: str, market: MarketConfig = MARKETS["ndx"]) -> None:
@@ -229,6 +245,21 @@ def send_email(message: str, market: MarketConfig = MARKETS["ndx"]) -> None:
         smtp.send_message(email)
 
 
+def send_notifications(message: str, market: MarketConfig) -> None:
+    """分别尝试所有通知渠道，结束后汇总失败，避免一个渠道阻断另一个。"""
+    errors = []
+    for name, send in (
+        ("Telegram", lambda: send_telegram(message)),
+        ("Email", lambda: send_email(message, market)),
+    ):
+        try:
+            send()
+        except Exception as exc:  # noqa: BLE001 - 继续尝试其他渠道
+            errors.append(f"{name}: {exc}")
+    if errors:
+        raise RuntimeError("通知发送失败；" + " | ".join(errors))
+
+
 def main() -> int:
     try:
         market_key = os.environ.get("MARKET", "ndx").strip().lower()
@@ -247,8 +278,7 @@ def main() -> int:
                 "✅ Telegram 及已配置的邮件通知流程已正常触发。\n"
                 "📡 后续只有达到策略信号时才会发送加仓提醒。"
             )
-            send_telegram(message)
-            send_email(message, market)
+            send_notifications(message, market)
             print("TEST_NOTIFICATION_SENT")
             return 0
 
@@ -268,8 +298,7 @@ def main() -> int:
             return 0
         message = format_message(current, signals, market)
         print(message)
-        send_telegram(message)
-        send_email(message, market)
+        send_notifications(message, market)
         print("NOTIFICATION_SENT")
         return 0
     except Exception as exc:  # noqa: BLE001 - Actions 日志需要给出清晰错误
@@ -279,3 +308,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
