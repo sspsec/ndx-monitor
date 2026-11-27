@@ -8,6 +8,7 @@ import os
 import smtplib
 import ssl
 import sys
+import time
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -110,13 +111,24 @@ def _fetch_yahoo_chart(config: MarketConfig) -> list[tuple[dt.date, float]]:
 def _fetch_fred_csv(config: MarketConfig) -> list[tuple[dt.date, float]]:
     """从美联储 St. Louis FRED CSV 获取指数日线收盘价（美国机房高可用兜底）。"""
     since = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=5 * 365)).isoformat()
-    response = requests.get(
-        "https://fred.stlouisfed.org/graph/fredgraph.csv",
-        params={"id": config.fred_series, "cosd": since},
-        headers=DEFAULT_HEADERS,
-        timeout=20,
-    )
-    response.raise_for_status()
+    last_exc: Exception | None = None
+    response = None
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                "https://fred.stlouisfed.org/graph/fredgraph.csv",
+                params={"id": config.fred_series, "cosd": since},
+                headers=DEFAULT_HEADERS,
+                timeout=45,
+            )
+            response.raise_for_status()
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(2)
+    if response is None:
+        raise RuntimeError(str(last_exc))
     rows = []
     for line in response.text.splitlines()[1:]:
         if "," not in line:
