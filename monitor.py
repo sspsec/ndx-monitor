@@ -39,14 +39,15 @@ DEFAULT_HEADERS = {
 class MarketConfig:
     key: str
     yahoo_symbol: str
+    fred_series: str
     eastmoney_secid: str
     display_name: str
     short_name: str
 
 
 MARKETS = {
-    "ndx": MarketConfig("ndx", "^NDX", "100.NDX", "纳斯达克100", "NDQ"),
-    "sp500": MarketConfig("sp500", "^GSPC", "100.SPX", "标普500", "SP500"),
+    "ndx": MarketConfig("ndx", "^NDX", "NASDAQ100", "100.NDX", "纳斯达克100", "NDQ"),
+    "sp500": MarketConfig("sp500", "^GSPC", "SP500", "100.SPX", "标普500", "SP500"),
 }
 
 
@@ -106,8 +107,30 @@ def _fetch_yahoo_chart(config: MarketConfig) -> list[tuple[dt.date, float]]:
     return rows
 
 
+def _fetch_fred_csv(config: MarketConfig) -> list[tuple[dt.date, float]]:
+    """从美联储 St. Louis FRED CSV 获取指数日线收盘价（美国机房高可用兜底）。"""
+    since = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=5 * 365)).isoformat()
+    response = requests.get(
+        "https://fred.stlouisfed.org/graph/fredgraph.csv",
+        params={"id": config.fred_series, "cosd": since},
+        headers=DEFAULT_HEADERS,
+        timeout=20,
+    )
+    response.raise_for_status()
+    rows = []
+    for line in response.text.splitlines()[1:]:
+        if "," not in line:
+            continue
+        date_str, close_str = line.split(",", 1)
+        close_str = close_str.strip()
+        if not close_str or close_str == ".":
+            continue
+        rows.append((dt.date.fromisoformat(date_str.strip()), float(close_str)))
+    return rows
+
+
 def _fetch_eastmoney_kline(config: MarketConfig) -> list[tuple[dt.date, float]]:
-    """从东方财富日K线接口获取指定指数的收盘价（作为 Yahoo 限流时的兜底源）。"""
+    """从东方财富日K线接口获取指定指数的收盘价（国内网络兜底）。"""
     response = requests.get(
         "https://push2his.eastmoney.com/api/qt/stock/kline/get",
         params={
@@ -132,10 +155,11 @@ def _fetch_eastmoney_kline(config: MarketConfig) -> list[tuple[dt.date, float]]:
 
 
 def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
-    """优先从 Yahoo Finance 获取日线收盘价，限流或失败时自动切换东方财富兜底。"""
+    """优先从 Yahoo Finance 获取日线收盘价，失败时依次切换 FRED / 东方财富兜底。"""
     errors: list[str] = []
     for source_name, fetcher in (
         ("Yahoo Finance", _fetch_yahoo_chart),
+        ("FRED", _fetch_fred_csv),
         ("Eastmoney", _fetch_eastmoney_kline),
     ):
         try:
