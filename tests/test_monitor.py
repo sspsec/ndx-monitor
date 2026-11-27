@@ -1,6 +1,8 @@
 import datetime as dt
 import unittest
+from unittest.mock import patch
 
+import monitor
 from monitor import MARKETS, build_metrics, find_signals, format_message
 
 
@@ -33,6 +35,19 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNotNone(current)
         message = format_message(current, [("第一档", 3000)], MARKETS["sp500"])
         self.assertIn("SP500 标普500加仓提醒", message)
+
+    def test_fetch_market_falls_back_to_eastmoney_when_yahoo_fails(self):
+        fake_rows = [
+            (dt.date(2025, 1, 1) + dt.timedelta(days=i), 20000.0 + i)
+            for i in range(260)
+        ]
+        with patch(
+            "monitor._fetch_yahoo_chart",
+            side_effect=RuntimeError("429 Too Many Requests"),
+        ), patch("monitor._fetch_eastmoney_kline", return_value=fake_rows) as em:
+            rows = monitor.fetch_market(MARKETS["ndx"])
+        em.assert_called_once_with(MARKETS["ndx"])
+        self.assertEqual(len(rows), 260)
 
 
 if __name__ == "__main__":

@@ -27,17 +27,26 @@ STAGES = (
 STAGE4_AMOUNT = 6000
 
 
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+}
+
+
 @dataclass(frozen=True)
 class MarketConfig:
     key: str
     yahoo_symbol: str
+    eastmoney_secid: str
     display_name: str
     short_name: str
 
 
 MARKETS = {
-    "ndx": MarketConfig("ndx", "^NDX", "纳斯达克100", "NDQ"),
-    "sp500": MarketConfig("sp500", "^GSPC", "标普500", "SP500"),
+    "ndx": MarketConfig("ndx", "^NDX", "100.NDX", "纳斯达克100", "NDQ"),
+    "sp500": MarketConfig("sp500", "^GSPC", "100.SPX", "标普500", "SP500"),
 }
 
 
@@ -51,7 +60,7 @@ class DailyMetric:
     ma60_reclaim_3d: bool
 
 
-def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
+def _fetch_yahoo_chart(config: MarketConfig) -> list[tuple[dt.date, float]]:
     """从 Yahoo Finance chart API 获取指定指数的日线收盘价。"""
     now = int(dt.datetime.now(dt.timezone.utc).timestamp())
     params = {
@@ -68,7 +77,7 @@ def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
             response = requests.get(
                 f"https://{host}/v8/finance/chart/{config.yahoo_symbol.replace('^', '%5E')}",
                 params=params,
-                headers={"User-Agent": "ndx-monitor/1.0"},
+                headers=DEFAULT_HEADERS,
                 timeout=20,
             )
             response.raise_for_status()
@@ -94,9 +103,53 @@ def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
             continue
         day = dt.datetime.fromtimestamp(timestamp, tz=dt.timezone.utc).date()
         rows.append((day, float(close)))
-    if len(rows) < LOOKBACK + 3:
-        raise RuntimeError(f"有效日线不足，需要至少 {LOOKBACK + 3} 条，实际 {len(rows)} 条")
     return rows
+
+
+def _fetch_eastmoney_kline(config: MarketConfig) -> list[tuple[dt.date, float]]:
+    """从东方财富日K线接口获取指定指数的收盘价（作为 Yahoo 限流时的兜底源）。"""
+    response = requests.get(
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+        params={
+            "secid": config.eastmoney_secid,
+            "fields1": "f1,f2,f3",
+            "fields2": "f51,f53",
+            "klt": "101",
+            "fqt": "0",
+            "end": "20500101",
+            "lmt": "1300",
+        },
+        headers=DEFAULT_HEADERS,
+        timeout=20,
+    )
+    response.raise_for_status()
+    klines = ((response.json().get("data") or {}).get("klines")) or []
+    rows = []
+    for entry in klines:
+        date_str, close_str = entry.split(",", 1)
+        rows.append((dt.date.fromisoformat(date_str), float(close_str)))
+    return rows
+
+
+def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
+    """优先从 Yahoo Finance 获取日线收盘价，限流或失败时自动切换东方财富兜底。"""
+    errors: list[str] = []
+    for source_name, fetcher in (
+        ("Yahoo Finance", _fetch_yahoo_chart),
+        ("Eastmoney", _fetch_eastmoney_kline),
+    ):
+        try:
+            rows = fetcher(config)
+            if len(rows) >= LOOKBACK + 3:
+                return rows
+            errors.append(
+                f"{source_name}: 有效日线不足，需要至少 {LOOKBACK + 3} 条，实际 {len(rows)} 条"
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back to next data source
+            errors.append(f"{source_name}: {exc}")
+    raise RuntimeError(
+        f"获取 {config.yahoo_symbol} 行情失败；" + " | ".join(errors)
+    )
 
 
 def fetch_ndx() -> list[tuple[dt.date, float]]:
