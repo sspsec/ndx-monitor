@@ -87,6 +87,28 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("RSI(14)：", msg)
         self.assertIn("VIX 恐慌指数：26.50", msg)
 
+    def test_write_snapshot_creates_market_json(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        rows = [(dt.date(2025, 1, 1) + dt.timedelta(days=i), 100.0) for i in range(255)]
+        current = build_metrics(rows)[-1]
+        self.assertIsNotNone(current)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = monitor.write_snapshot(
+                current,
+                [("第一档", 3000)],
+                MARKETS["ndx"],
+                vix_latest=(dt.date(2025, 9, 12), 21.5),
+                snapshot_dir=tmp,
+            )
+            self.assertTrue(Path(out).exists())
+            data = json.loads(Path(out).read_text(encoding="utf-8"))
+            self.assertEqual(data["market"], "ndx")
+            self.assertEqual(data["vix"], 21.5)
+            self.assertEqual(data["signals"], ["第一档"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import smtplib
 import ssl
@@ -12,6 +13,7 @@ import time
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr
+from pathlib import Path
 from statistics import mean
 from typing import Any
 
@@ -403,6 +405,35 @@ def format_message(
     return "\n".join(lines)
 
 
+def write_snapshot(
+    current: DailyMetric,
+    signals: list[tuple[str, int]],
+    market: MarketConfig,
+    vix_latest: tuple[dt.date, float] | None = None,
+    snapshot_dir: str | Path = "state",
+) -> Path:
+    """保存最新行情快照到 state/<market>.json，供 GitHub Actions 提交保活。"""
+    out_dir = Path(snapshot_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{market.key}.json"
+    payload = {
+        "market": market.key,
+        "symbol": market.yahoo_symbol,
+        "date": current.date.isoformat(),
+        "close": round(current.close, 2),
+        "reference_high": round(current.reference_high, 2),
+        "drawdown_pct": round(current.drawdown * 100, 2),
+        "ma60": round(current.ma60, 2) if current.ma60 is not None else None,
+        "ma200": round(current.ma200, 2) if current.ma200 is not None else None,
+        "rsi14": round(current.rsi14, 1) if current.rsi14 is not None else None,
+        "vix": round(vix_latest[1], 2) if vix_latest is not None else None,
+        "vix_date": vix_latest[0].isoformat() if vix_latest is not None else None,
+        "signals": [name for name, _ in signals],
+    }
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return out_path
+
+
 def send_email(message: str, market: MarketConfig = MARKETS["ndx"]) -> bool:
     """通过 SMTP 发送邮件；未配置完整 SMTP Secrets 时跳过并返回 False。"""
     host = os.environ.get("SMTP_HOST", "").strip()
@@ -483,6 +514,9 @@ def main() -> int:
             f"reference_high={current.reference_high:.2f} "
             f"drawdown={current.drawdown * 100:.2f}%{extra_str}"
         )
+        snapshot_dir = os.environ.get("SNAPSHOT_DIR", "").strip()
+        if snapshot_dir:
+            write_snapshot(current, signals, market, vix_latest=vix_latest, snapshot_dir=snapshot_dir)
         if not signals:
             print("NO_SIGNAL")
             return 0
