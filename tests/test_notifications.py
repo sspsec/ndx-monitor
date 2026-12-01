@@ -15,6 +15,8 @@ class NotificationTests(unittest.TestCase):
                 os.environ, MARKET="ndx", TEST_NOTIFICATION=test_mode,
                 TELEGRAM_BOT_TOKEN="unused", TELEGRAM_CHAT_ID="unused"
             ), patch("monitor.fetch_market", return_value=[]), patch(
+                "monitor.fetch_vix", return_value=(dt.date(2026, 11, 2), 22.5)
+            ), patch(
                 "monitor.build_metrics", return_value=[
                     monitor.DailyMetric(dt.date(2026, 11, 2), 89, 100, .11, 95, False)
                 ]

@@ -49,6 +49,44 @@ class MonitorTests(unittest.TestCase):
         fred.assert_called_once_with(MARKETS["ndx"])
         self.assertEqual(len(rows), 260)
 
+    def test_oscillation_in_same_cycle_does_not_retrigger(self):
+        rows = [(dt.date(2025, 1, 1) + dt.timedelta(days=i), 100.0) for i in range(252)]
+        rows += [
+            (dt.date(2025, 10, 1), 89.0),
+            (dt.date(2025, 10, 2), 92.0),
+            (dt.date(2025, 10, 3), 89.5),
+        ]
+        metrics = build_metrics(rows)
+        self.assertEqual(find_signals(metrics), [])
+
+    def test_fetch_market_deduplicates_and_sorts(self):
+        unordered = [
+            (dt.date(2025, 1, 1) + dt.timedelta(days=i), 100.0 + i)
+            for i in range(260, 0, -1)
+        ] + [(dt.date(2025, 1, 2), 999.0)]
+        with patch("monitor._fetch_yahoo_chart", return_value=unordered):
+            rows = monitor.fetch_market(MARKETS["ndx"])
+        self.assertEqual(len(rows), 260)
+        self.assertEqual(rows[0][0], dt.date(2025, 1, 2))
+        self.assertLess(rows[0][0], rows[-1][0])
+
+    def test_format_message_includes_vix_rsi_ma200(self):
+        rows = [(dt.date(2025, 1, 1) + dt.timedelta(days=i), 100.0 + (i % 3)) for i in range(255)]
+        current = build_metrics(rows)[-1]
+        self.assertIsNotNone(current)
+        self.assertIsNotNone(current.ma200)
+        self.assertIsNotNone(current.rsi14)
+        msg = format_message(
+            current,
+            [("第一档", 3000)],
+            MARKETS["ndx"],
+            vix_latest=(dt.date(2025, 9, 12), 26.5),
+        )
+        self.assertIn("MA60：", msg)
+        self.assertIn("MA200：", msg)
+        self.assertIn("RSI(14)：", msg)
+        self.assertIn("VIX 恐慌指数：26.50", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

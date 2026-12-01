@@ -20,6 +20,8 @@ import requests
 
 LOOKBACK = 252
 MA_CONFIRM = 60
+MA_LONG = 200
+RSI_PERIOD = 14
 STAGES = (
     (0.10, "第一档", 3000),
     (0.15, "第二档", 5000),
@@ -60,6 +62,11 @@ class DailyMetric:
     drawdown: float
     ma60: float | None
     ma60_reclaim_3d: bool
+    ma200: float | None = None
+    rsi14: float | None = None
+
+
+VIX_CONFIG = MarketConfig("vix", "^VIX", "VIXCLS", "100.VIX", "VIX 恐慌指数", "VIX")
 
 
 def _fetch_yahoo_chart(config: MarketConfig) -> list[tuple[dt.date, float]]:
@@ -166,6 +173,14 @@ def _fetch_eastmoney_kline(config: MarketConfig) -> list[tuple[dt.date, float]]:
     return rows
 
 
+def _normalize_rows(rows: list[tuple[dt.date, float]]) -> list[tuple[dt.date, float]]:
+    """按日期去重并升序排列，避免重复日期或乱序影响信号判断。"""
+    by_date: dict[dt.date, float] = {}
+    for day, close in rows:
+        by_date[day] = close
+    return sorted(by_date.items(), key=lambda item: item[0])
+
+
 def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
     """优先从 Yahoo Finance 获取日线收盘价，失败时依次切换 FRED / 东方财富兜底。"""
     errors: list[str] = []
@@ -175,7 +190,7 @@ def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
         ("Eastmoney", _fetch_eastmoney_kline),
     ):
         try:
-            rows = fetcher(config)
+            rows = _normalize_rows(fetcher(config))
             if len(rows) >= LOOKBACK + 3:
                 return rows
             errors.append(
@@ -188,19 +203,53 @@ def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
     )
 
 
+def fetch_vix() -> tuple[dt.date, float] | None:
+    """获取最新 VIX 恐慌指数收盘价；失败时返回 None，不阻断主流程。"""
+    for fetcher in (_fetch_yahoo_chart, _fetch_fred_csv):
+        try:
+            rows = _normalize_rows(fetcher(VIX_CONFIG))
+            if rows:
+                return rows[-1]
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 def fetch_ndx() -> list[tuple[dt.date, float]]:
     """兼容旧调用：获取 Nasdaq-100 日线收盘价。"""
     return fetch_market(MARKETS["ndx"])
 
 
+def _compute_rsi(closes: list[float], period: int = RSI_PERIOD) -> list[float | None]:
+    """使用 Wilder 平滑法计算每日 RSI。"""
+    rsi: list[float | None] = [None] * len(closes)
+    if len(closes) <= period:
+        return rsi
+    gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, period + 1)]
+    losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, period + 1)]
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    rsi[period] = 100.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    for i in range(period + 1, len(closes)):
+        delta = closes[i] - closes[i - 1]
+        gain = max(delta, 0.0)
+        loss = max(-delta, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+        rsi[i] = 100.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    return rsi
+
+
 def build_metrics(rows: list[tuple[dt.date, float]]) -> list[DailyMetric | None]:
-    """按 Pine 脚本口径计算 252 日参考高点、回撤和 MA60。"""
+    """按 Pine 脚本口径计算 252 日参考高点、回撤、MA60、MA200 和 RSI(14)。"""
     closes = [close for _, close in rows]
+    rsi_series = _compute_rsi(closes, RSI_PERIOD)
     metrics: list[DailyMetric | None] = [None] * len(rows)
     for i in range(LOOKBACK, len(rows)):
         reference_high = max(closes[i - LOOKBACK : i])
         drawdown = 1.0 - closes[i] / reference_high
         ma60 = mean(closes[i - MA_CONFIRM + 1 : i + 1]) if i >= MA_CONFIRM - 1 else None
+        ma200 = mean(closes[i - MA_LONG + 1 : i + 1]) if i >= MA_LONG - 1 else None
         reclaim = False
         if i >= MA_CONFIRM + 1:
             reclaim = all(
@@ -214,33 +263,82 @@ def build_metrics(rows: list[tuple[dt.date, float]]) -> list[DailyMetric | None]
             drawdown=drawdown,
             ma60=ma60,
             ma60_reclaim_3d=reclaim,
+            ma200=ma200,
+            rsi14=rsi_series[i],
         )
     return metrics
 
 
+def _cycle_triggered_stages(metrics: list[DailyMetric | None]) -> set[str]:
+    """回溯当前 252 日高点周期内已经触发过的档位，防止同一轮震荡重复提醒。"""
+    current = metrics[-1]
+    if current is None:
+        return set()
+    triggered: set[str] = set()
+    ref_high = current.reference_high
+    for idx in range(len(metrics) - 2, -1, -1):
+        curr_m = metrics[idx]
+        if curr_m is None:
+            break
+        if abs(curr_m.reference_high - ref_high) > 1e-9 or curr_m.drawdown <= 0:
+            break
+        prev_m = metrics[idx - 1] if idx > 0 else None
+        prev_dd = prev_m.drawdown if prev_m is not None else 0.0
+        for threshold, name, _ in STAGES:
+            if prev_dd < threshold <= curr_m.drawdown:
+                triggered.add(name)
+        s4_now = curr_m.drawdown >= 0.25 and curr_m.ma60_reclaim_3d
+        s4_prev = prev_m is not None and prev_m.drawdown >= 0.25 and prev_m.ma60_reclaim_3d
+        if s4_now and not s4_prev:
+            triggered.add("第四档")
+        if prev_m is None:
+            break
+    return triggered
+
+
 def find_signals(metrics: list[DailyMetric | None]) -> list[tuple[str, int]]:
-    """只检测最新一根日线的跨越事件，避免每天重复推送。"""
+    """只检测最新一根日线在当前高点周期内首次跨越的档位，避免震荡重复推送。"""
     current = metrics[-1]
     previous = metrics[-2]
     if current is None or previous is None:
         return []
 
+    already_triggered = _cycle_triggered_stages(metrics)
     signals: list[tuple[str, int]] = []
     for threshold, name, amount in STAGES:
-        if previous.drawdown < threshold <= current.drawdown:
+        if name not in already_triggered and previous.drawdown < threshold <= current.drawdown:
             signals.append((name, amount))
 
     stage4_now = current.drawdown >= 0.25 and current.ma60_reclaim_3d
     stage4_before = previous.drawdown >= 0.25 and previous.ma60_reclaim_3d
-    if stage4_now and not stage4_before:
+    if "第四档" not in already_triggered and stage4_now and not stage4_before:
         signals.append(("第四档", STAGE4_AMOUNT))
     return signals
+
+
+def _vix_regime(vix: float) -> str:
+    if vix >= 30:
+        return "极端恐慌（左侧高赔率区）"
+    if vix >= 20:
+        return "波动升温（谨慎/关注）"
+    if vix >= 15:
+        return "正常波动"
+    return "低波动偏乐观"
+
+
+def _rsi_regime(rsi: float) -> str:
+    if rsi <= 30:
+        return "超卖区"
+    if rsi >= 70:
+        return "超买区"
+    return "中性"
 
 
 def format_message(
     current: DailyMetric,
     signals: list[tuple[str, int]],
     market: MarketConfig = MARKETS["ndx"],
+    vix_latest: tuple[dt.date, float] | None = None,
 ) -> str:
     date_text = current.date.isoformat()
     total_amount = sum(amount for _, amount in signals)
@@ -251,8 +349,19 @@ def format_message(
         f"💵 指数收盘：{current.close:,.2f}",
         f"🏔️ 252日最高收盘：{current.reference_high:,.2f}",
         f"📊 当前回撤：{current.drawdown * 100:.2f}%",
-        "",
     ]
+    if current.ma60 is not None:
+        ma60_diff = (current.close / current.ma60 - 1.0) * 100
+        lines.append(f"📐 MA60：{current.ma60:,.2f}（{ma60_diff:+.2f}%）")
+    if current.ma200 is not None:
+        ma200_diff = (current.close / current.ma200 - 1.0) * 100
+        lines.append(f"📏 MA200：{current.ma200:,.2f}（{ma200_diff:+.2f}%）")
+    if current.rsi14 is not None:
+        lines.append(f"🧭 RSI(14)：{current.rsi14:.1f}（{_rsi_regime(current.rsi14)}）")
+    if vix_latest is not None:
+        vix_date, vix_val = vix_latest
+        lines.append(f"😱 VIX 恐慌指数：{vix_val:.2f}（{_vix_regime(vix_val)}，{vix_date}）")
+    lines.append("")
     for name, amount in signals:
         suffix = "（需同时满足 MA60 三日确认）" if name == "第四档" else ""
         lines.append(f"🚦 触发{name}：场内加仓 {amount:,} 元{suffix}")
@@ -268,14 +377,14 @@ def format_message(
     return "\n".join(lines)
 
 
-def send_email(message: str, market: MarketConfig = MARKETS["ndx"]) -> None:
-    """通过 SMTP 发送邮件；未配置完整 SMTP Secrets 时跳过。"""
+def send_email(message: str, market: MarketConfig = MARKETS["ndx"]) -> bool:
+    """通过 SMTP 发送邮件；未配置完整 SMTP Secrets 时跳过并返回 False。"""
     host = os.environ.get("SMTP_HOST", "").strip()
     username = os.environ.get("SMTP_USERNAME", "").strip()
     password = os.environ.get("SMTP_PASSWORD", "").strip()
     recipient = os.environ.get("EMAIL_TO", "").strip()
     if not all((host, username, password, recipient)):
-        return
+        return False
 
     try:
         port = int(os.environ.get("SMTP_PORT", "587"))
@@ -295,7 +404,7 @@ def send_email(message: str, market: MarketConfig = MARKETS["ndx"]) -> None:
         with smtplib.SMTP_SSL(host, port, timeout=20, context=ssl.create_default_context()) as smtp:
             smtp.login(username, password)
             smtp.send_message(email)
-        return
+        return True
 
     with smtplib.SMTP(host, port, timeout=20) as smtp:
         smtp.ehlo()
@@ -303,6 +412,7 @@ def send_email(message: str, market: MarketConfig = MARKETS["ndx"]) -> None:
         smtp.ehlo()
         smtp.login(username, password)
         smtp.send_message(email)
+    return True
 
 
 def main() -> int:
@@ -323,8 +433,8 @@ def main() -> int:
                 "📧 这是邮件通知测试。\n"
                 "📡 后续只有达到策略信号时才会发送加仓提醒。"
             )
-            send_email(message, market)
-            print("TEST_NOTIFICATION_SENT")
+            sent = send_email(message, market)
+            print("TEST_NOTIFICATION_SENT" if sent else "SKIPPED_MISSING_SMTP")
             return 0
 
         rows = fetch_market(market)
@@ -332,19 +442,28 @@ def main() -> int:
         current = metrics[-1]
         if current is None:
             raise RuntimeError("当前没有可用指标")
+        vix_latest = fetch_vix()
         signals = find_signals(metrics)
+        extra = []
+        if current.ma200 is not None:
+            extra.append(f"ma200={current.ma200:.2f}")
+        if current.rsi14 is not None:
+            extra.append(f"rsi14={current.rsi14:.1f}")
+        if vix_latest is not None:
+            extra.append(f"vix={vix_latest[1]:.2f}")
+        extra_str = (" " + " ".join(extra)) if extra else ""
         print(
             f"{market.short_name} {current.date} close={current.close:.2f} "
             f"reference_high={current.reference_high:.2f} "
-            f"drawdown={current.drawdown * 100:.2f}%"
+            f"drawdown={current.drawdown * 100:.2f}%{extra_str}"
         )
         if not signals:
             print("NO_SIGNAL")
             return 0
-        message = format_message(current, signals, market)
+        message = format_message(current, signals, market, vix_latest=vix_latest)
         print(message)
-        send_email(message, market)
-        print("NOTIFICATION_SENT")
+        sent = send_email(message, market)
+        print("NOTIFICATION_SENT" if sent else "SKIPPED_MISSING_SMTP")
         return 0
     except Exception as exc:  # noqa: BLE001 - Actions 日志需要给出清晰错误
         print(f"ERROR: {exc}", file=sys.stderr)
