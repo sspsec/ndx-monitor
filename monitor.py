@@ -120,20 +120,20 @@ def _fetch_fred_csv(config: MarketConfig) -> list[tuple[dt.date, float]]:
     since = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=5 * 365)).isoformat()
     last_exc: Exception | None = None
     response = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             response = requests.get(
                 "https://fred.stlouisfed.org/graph/fredgraph.csv",
                 params={"id": config.fred_series, "cosd": since},
                 headers=DEFAULT_HEADERS,
-                timeout=45,
+                timeout=60,
             )
             response.raise_for_status()
             break
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            if attempt == 0:
-                time.sleep(2)
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
     if response is None:
         raise RuntimeError(str(last_exc))
     rows = []
@@ -203,11 +203,37 @@ def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
     )
 
 
+def _fetch_cboe_vix() -> list[tuple[dt.date, float]]:
+    """从 CBOE 官方 CDN 获取 VIX 历史日线收盘价（高可用兜底）。"""
+    response = requests.get(
+        "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv",
+        headers=DEFAULT_HEADERS,
+        timeout=20,
+    )
+    response.raise_for_status()
+    rows = []
+    for line in response.text.splitlines()[1:]:
+        parts = line.split(",")
+        if len(parts) < 5:
+            continue
+        date_str = parts[0].strip()
+        close_str = parts[4].strip()
+        if not date_str or not close_str:
+            continue
+        m, d, y = date_str.split("/")
+        rows.append((dt.date(int(y), int(m), int(d)), float(close_str)))
+    return rows
+
+
 def fetch_vix() -> tuple[dt.date, float] | None:
     """获取最新 VIX 恐慌指数收盘价；失败时返回 None，不阻断主流程。"""
-    for fetcher in (_fetch_yahoo_chart, _fetch_fred_csv):
+    for fetcher in (
+        lambda: _fetch_cboe_vix(),
+        lambda: _fetch_yahoo_chart(VIX_CONFIG),
+        lambda: _fetch_fred_csv(VIX_CONFIG),
+    ):
         try:
-            rows = _normalize_rows(fetcher(VIX_CONFIG))
+            rows = _normalize_rows(fetcher())
             if rows:
                 return rows[-1]
         except Exception:  # noqa: BLE001
