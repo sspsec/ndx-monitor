@@ -80,7 +80,7 @@ class MonitorTests(unittest.TestCase):
             (dt.date(2025, 1, 1) + dt.timedelta(days=i), 100.0 + i)
             for i in range(260, 0, -1)
         ] + [(dt.date(2025, 1, 2), 999.0)]
-        with patch("monitor._fetch_yahoo_chart", return_value=unordered):
+        with patch("monitor._fetch_cnbc_bars", return_value=unordered):
             rows = monitor.fetch_market(MARKETS["ndx"])
         self.assertEqual(len(rows), 260)
         self.assertEqual(rows[0][0], dt.date(2025, 1, 2))

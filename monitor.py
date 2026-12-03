@@ -70,7 +70,7 @@ class DailyMetric:
     rsi14: float | None = None
 
 
-VIX_CONFIG = MarketConfig("vix", "^VIX", "VIXCLS", "100.VIX", "VIX 恐慌指数", "VIX")
+VIX_CONFIG = MarketConfig("vix", ".VIX", "us.VIX", "^VIX", "VIXCLS", "100.VIX", "VIX 恐慌指数", "VIX")
 
 
 def _fetch_cnbc_bars(config: MarketConfig) -> list[tuple[dt.date, float]]:
