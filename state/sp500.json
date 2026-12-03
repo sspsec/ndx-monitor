@@ -1,0 +1,14 @@
+{
+  "market": "sp500",
+  "symbol": "^GSPC",
+  "date": "2026-12-02",
+  "close": 7401.26,
+  "reference_high": 7818.93,
+  "drawdown_pct": 5.34,
+  "ma60": 7586.94,
+  "ma200": 7362.46,
+  "rsi14": 49.2,
+  "vix": 18.38,
+  "vix_date": "2026-12-02",
+  "signals": []
+}
