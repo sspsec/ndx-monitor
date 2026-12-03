@@ -43,6 +43,8 @@ DEFAULT_HEADERS = {
 @dataclass(frozen=True)
 class MarketConfig:
     key: str
+    cnbc_symbol: str
+    tencent_symbol: str
     yahoo_symbol: str
     fred_series: str
     eastmoney_secid: str
@@ -51,8 +53,8 @@ class MarketConfig:
 
 
 MARKETS = {
-    "ndx": MarketConfig("ndx", "^NDX", "NASDAQ100", "100.NDX", "纳斯达克100", "NDQ"),
-    "sp500": MarketConfig("sp500", "^GSPC", "SP500", "100.SPX", "标普500", "SP500"),
+    "ndx": MarketConfig("ndx", ".NDX", "us.NDX", "^NDX", "NASDAQ100", "100.NDX", "纳斯达克100", "NDQ"),
+    "sp500": MarketConfig("sp500", ".SPX", "us.INX", "^GSPC", "SP500", "100.SPX", "标普500", "SP500"),
 }
 
 
@@ -69,6 +71,47 @@ class DailyMetric:
 
 
 VIX_CONFIG = MarketConfig("vix", "^VIX", "VIXCLS", "100.VIX", "VIX 恐慌指数", "VIX")
+
+
+def _fetch_cnbc_bars(config: MarketConfig) -> list[tuple[dt.date, float]]:
+    """从 CNBC 行情接口获取指定指数的日线收盘价（美股机房高可用主源）。"""
+    today = dt.datetime.now(dt.timezone.utc).date()
+    start = (today - dt.timedelta(days=5 * 365)).strftime("%Y%m%d")
+    end = (today + dt.timedelta(days=1)).strftime("%Y%m%d")
+    url = (
+        f"https://ts-api.cnbc.com/harmony/app/bars/{config.cnbc_symbol}"
+        f"/1D/{start}000000/{end}000000/adjusted/EST5EDT.json"
+    )
+    response = requests.get(url, headers=DEFAULT_HEADERS, timeout=20)
+    response.raise_for_status()
+    bars = ((response.json().get("barData") or {}).get("priceBars")) or []
+    rows_by_day: dict[dt.date, float] = {}
+    for bar in bars:
+        trade_time = str(bar.get("tradeTime") or "")
+        close = bar.get("close")
+        if len(trade_time) < 8 or close is None:
+            continue
+        day = dt.datetime.strptime(trade_time[:8], "%Y%m%d").date()
+        rows_by_day[day] = float(close)
+    return sorted(rows_by_day.items())
+
+
+def _fetch_tencent_kline(config: MarketConfig) -> list[tuple[dt.date, float]]:
+    """从腾讯财经美股日K线接口获取指定指数的收盘价。"""
+    response = requests.get(
+        "https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get",
+        params={"param": f"{config.tencent_symbol},day,,,1300,qfq"},
+        headers=DEFAULT_HEADERS,
+        timeout=20,
+    )
+    response.raise_for_status()
+    klines = (((response.json().get("data") or {}).get(config.tencent_symbol) or {}).get("day")) or []
+    rows = []
+    for entry in klines:
+        if len(entry) < 3:
+            continue
+        rows.append((dt.date.fromisoformat(entry[0]), float(entry[2])))
+    return rows
 
 
 def _fetch_yahoo_chart(config: MarketConfig) -> list[tuple[dt.date, float]]:
@@ -184,12 +227,14 @@ def _normalize_rows(rows: list[tuple[dt.date, float]]) -> list[tuple[dt.date, fl
 
 
 def fetch_market(config: MarketConfig) -> list[tuple[dt.date, float]]:
-    """优先从 Yahoo Finance 获取日线收盘价，失败时依次切换 FRED / 东方财富兜底。"""
+    """优先从 CNBC 获取日线收盘价，失败时依次切换腾讯财经 / FRED / 东方财富 / Yahoo Finance 兜底。"""
     errors: list[str] = []
     for source_name, fetcher in (
-        ("Yahoo Finance", _fetch_yahoo_chart),
+        ("CNBC", _fetch_cnbc_bars),
+        ("Tencent", _fetch_tencent_kline),
         ("FRED", _fetch_fred_csv),
         ("Eastmoney", _fetch_eastmoney_kline),
+        ("Yahoo Finance", _fetch_yahoo_chart),
     ):
         try:
             rows = _normalize_rows(fetcher(config))

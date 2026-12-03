@@ -36,14 +36,30 @@ class MonitorTests(unittest.TestCase):
         message = format_message(current, [("第一档", 3000)], MARKETS["sp500"])
         self.assertIn("SP500 标普500加仓提醒", message)
 
-    def test_fetch_market_falls_back_to_fred_when_yahoo_fails(self):
+    def test_fetch_market_falls_back_to_tencent_when_cnbc_fails(self):
         fake_rows = [
             (dt.date(2025, 1, 1) + dt.timedelta(days=i), 20000.0 + i)
             for i in range(260)
         ]
         with patch(
-            "monitor._fetch_yahoo_chart",
-            side_effect=RuntimeError("429 Too Many Requests"),
+            "monitor._fetch_cnbc_bars",
+            side_effect=RuntimeError("CNBC error"),
+        ), patch("monitor._fetch_tencent_kline", return_value=fake_rows) as tencent:
+            rows = monitor.fetch_market(MARKETS["ndx"])
+        tencent.assert_called_once_with(MARKETS["ndx"])
+        self.assertEqual(len(rows), 260)
+
+    def test_fetch_market_falls_back_to_fred_when_primary_sources_fail(self):
+        fake_rows = [
+            (dt.date(2025, 1, 1) + dt.timedelta(days=i), 20000.0 + i)
+            for i in range(260)
+        ]
+        with patch(
+            "monitor._fetch_cnbc_bars",
+            side_effect=RuntimeError("CNBC error"),
+        ), patch(
+            "monitor._fetch_tencent_kline",
+            side_effect=RuntimeError("Tencent error"),
         ), patch("monitor._fetch_fred_csv", return_value=fake_rows) as fred:
             rows = monitor.fetch_market(MARKETS["ndx"])
         fred.assert_called_once_with(MARKETS["ndx"])
